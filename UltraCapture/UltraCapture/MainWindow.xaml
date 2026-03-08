@@ -1,0 +1,83 @@
+﻿<Window x:Class="UltraCapture.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="UltraCapture" WindowStyle="None" AllowsTransparency="True" 
+        Icon="田园犬_16x16.ico"
+        Background="Transparent" Topmost="True" WindowState="Maximized" 
+        RenderOptions.BitmapScalingMode="NearestNeighbor"
+        ShowInTaskbar="False"
+        KeyDown="Window_KeyDown">
+
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="Cursor" Value="Hand"/>
+        </Style>
+        <Style TargetType="ComboBox">
+            <Setter Property="Cursor" Value="Hand"/>
+        </Style>
+    </Window.Resources>
+
+    <Canvas x:Name="MainCanvas" Background="Transparent" 
+            MouseDown="MainCanvas_MouseDown" 
+            MouseMove="MainCanvas_MouseMove" 
+            MouseUp="MainCanvas_MouseUp">
+
+        <Image x:Name="BackgroundImage" Stretch="None" HorizontalAlignment="Left" VerticalAlignment="Top"/>
+
+        <Path x:Name="MaskPath" Fill="#88000000" IsHitTestVisible="False">
+            <Path.Data>
+                <CombinedGeometry GeometryCombineMode="Exclude">
+                    <CombinedGeometry.Geometry1>
+                        <RectangleGeometry Rect="0,0,10000,10000" />
+                    </CombinedGeometry.Geometry1>
+                    <CombinedGeometry.Geometry2>
+                        <RectangleGeometry x:Name="SelectionGeometry" Rect="0,0,0,0" />
+                    </CombinedGeometry.Geometry2>
+                </CombinedGeometry>
+            </Path.Data>
+        </Path>
+
+        <Rectangle x:Name="SelectionRect" Stroke="Cyan" StrokeThickness="2" Visibility="Collapsed" IsHitTestVisible="True"/>
+
+        <Border x:Name="CaptureToolBar" Background="White" Height="50" Visibility="Collapsed" 
+                CornerRadius="5" Padding="5" VerticalAlignment="Top"
+                MouseDown="ToolBar_MouseDown">
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="10" ShadowDepth="2" Opacity="0.5"/>
+            </Border.Effect>
+            <StackPanel Orientation="Horizontal">
+                <Button Content="矩形" Width="40" Margin="2" Click="BtnRect_Click"/>
+                <Button Content="箭頭" Width="40" Margin="2" Click="BtnArrow_Click"/>
+                <Button Content="文字" Width="40" Margin="2" Click="BtnText_Click"/>
+                <Button x:Name="BtnUndo" Content="撤銷" Width="40" Margin="2" Click="BtnUndo_Click" Background="#FFE0E0E0"/>
+
+                <ComboBox x:Name="ComboColor" Width="100" VerticalAlignment="Center" Margin="5" SelectedIndex="0">
+                    <ComboBox.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Orientation="Horizontal">
+                                <Rectangle Width="15" Height="15" Fill="{Binding Tag}" Margin="0,0,5,0" Stroke="Black" StrokeThickness="0.5"/>
+                                <TextBlock Text="{Binding Content}"/>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ComboBox.ItemTemplate>
+                    <ComboBoxItem Content="紅色" Tag="Red"/>
+                    <ComboBoxItem Content="橙色" Tag="Orange"/>
+                    <ComboBoxItem Content="黃色" Tag="Yellow"/>
+                    <ComboBoxItem Content="綠色" Tag="LimeGreen"/>
+                    <ComboBoxItem Content="青色" Tag="Cyan"/>
+                    <ComboBoxItem Content="藍色" Tag="RoyalBlue"/>
+                    <ComboBoxItem Content="紫色" Tag="BlueViolet"/>
+                    <ComboBoxItem Content="粉色" Tag="HotPink"/>
+                    <ComboBoxItem Content="黑色" Tag="Black"/>
+                    <ComboBoxItem Content="白色" Tag="White"/>
+                </ComboBox>
+
+                <Slider x:Name="SliderThickness" Width="60" Minimum="1" Maximum="10" Value="3" VerticalAlignment="Center" Margin="5,0"/>
+
+                <Button Content="複製" Width="45" Margin="2" Click="BtnCopy_Click"/>
+                <Button Content="保存" Width="45" Margin="2" Click="BtnSave_Click"/>
+                <Button Content="關閉" Width="45" Margin="2" Click="BtnClose_Click"/>
+            </StackPanel>
+        </Border>
+    </Canvas>
+</Window>
