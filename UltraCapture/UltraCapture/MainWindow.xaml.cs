@@ -14,18 +14,14 @@ using Win32 = Microsoft.Win32;
 
 namespace UltraCapture
 {
+    // 用于安全处理 Win32 图标句柄
+    // 解决 SafeIconHandle 缺失问题
     internal class SafeIconHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid
     {
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyIcon(IntPtr hIcon);
-        public SafeIconHandle(IntPtr handle) : base(true)
-        {
-            SetHandle(handle);
-        }
-        protected override bool ReleaseHandle()
-        {
-            return DestroyIcon(handle);
-        }
+        public SafeIconHandle(IntPtr handle) : base(true) { SetHandle(handle); }
+        protected override bool ReleaseHandle() => DestroyIcon(handle);
     }
 
     public partial class MainWindow : Window
@@ -86,12 +82,19 @@ namespace UltraCapture
         private static extern IntPtr WindowFromPoint(Drawing.Point point);
 
         [DllImport("user32.dll")]
+        private static extern IntPtr ChildWindowFromPointEx(IntPtr hWndParent, Drawing.Point pt, uint uFlags);
+
+        [DllImport("user32.dll")]
         private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
         private const uint GA_ROOT = 2;
+        private const uint GA_ROOTOWNER = 3; // [新增] 获取根所有者窗口
 
         [DllImport("user32.dll")]
         private static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
 
+        // [新增] ChildWindowFromPointEx 标志：忽略透明窗口、只返回可见窗口
+        private const uint CWP_SKIPINVISIBLE = 0x0001;
+        private const uint CWP_SKIPTRANSPARENT = 0x0002;
 
         // ------------------------------------
 
@@ -130,6 +133,7 @@ namespace UltraCapture
             this.Width = SystemParameters.PrimaryScreenWidth;
             this.Height = SystemParameters.PrimaryScreenHeight;
         }
+
 
         protected override void OnSourceInitialized(EventArgs e)
         {
@@ -449,47 +453,104 @@ namespace UltraCapture
             }
         }
 
-        // --- [修改后的 UpdateAutoWindowDetection] ---
+        // --- [大幅优化的 UpdateAutoWindowDetection 方法] ---
         private void UpdateAutoWindowDetection(System.Windows.Point pos)
         {
-            // [优化] 使用缓存的 _scaleX/Y
-            Drawing.Point screenPoint = new Drawing.Point((int)(pos.X * _scaleX), (int)(pos.Y * _scaleY));
+            // 1. 转换鼠标坐标为屏幕物理像素（适配DPI缩放）
+            Drawing.Point screenPoint = new Drawing.Point(
+                (int)Math.Round(pos.X * _scaleX),
+                (int)Math.Round(pos.Y * _scaleY)
+            );
+
             IntPtr thisHandle = new WindowInteropHelper(this).Handle;
             IntPtr targetHwnd = IntPtr.Zero;
             RECT targetRect = new RECT();
 
-            EnumWindows((hwnd, lParam) =>
+            // 2. 优先通过 WindowFromPoint 获取精准的顶层窗口（替代原有的 EnumWindows 全遍历）
+            IntPtr hwndFromPoint = WindowFromPoint(screenPoint);
+            if (hwndFromPoint != IntPtr.Zero && hwndFromPoint != thisHandle)
             {
-                if (hwnd == thisHandle || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return true;
-
-                // 过滤 Cloaked 窗口 (Win10+ 虚拟桌面或 UWP 挂起)
-                if (DwmGetWindowAttributeInt(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0) return true;
-
-                RECT rect;
-                if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out rect, Marshal.SizeOf(typeof(RECT))) != 0)
-                    GetWindowRect(hwnd, out rect);
-
-                if (screenPoint.X >= rect.Left && screenPoint.X < rect.Right && screenPoint.Y >= rect.Top && screenPoint.Y < rect.Bottom)
+                // 获取窗口的根所有者（解决子窗口识别问题）
+                IntPtr rootHwnd = GetAncestor(hwndFromPoint, GA_ROOTOWNER);
+                if (rootHwnd != IntPtr.Zero)
                 {
-                    if (rect.Right - rect.Left <= 0 || rect.Bottom - rect.Top <= 0) return true;
-                    targetHwnd = hwnd;
-                    targetRect = rect;
-                    return false;
+                    hwndFromPoint = rootHwnd;
                 }
-                return true;
-            }, IntPtr.Zero);
 
+                // 过滤无效窗口（不可见、最小化、Cloaked）
+                if (IsWindowVisible(hwndFromPoint) && !IsIconic(hwndFromPoint))
+                {
+                    // 检查是否为Cloaked窗口（Win10+ 虚拟桌面/挂起UWP）
+                    bool isCloaked = DwmGetWindowAttributeInt(hwndFromPoint, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0;
+                    if (!isCloaked)
+                    {
+                        // 3. 获取窗口真实边界（优先用DWM API，兼容高DPI）
+                        if (DwmGetWindowAttribute(hwndFromPoint, DWMWA_EXTENDED_FRAME_BOUNDS, out targetRect, Marshal.SizeOf(typeof(RECT))) != 0)
+                        {
+                            // 降级方案：使用GetWindowRect
+                            GetWindowRect(hwndFromPoint, out targetRect);
+                        }
+
+                        // 校验窗口矩形有效性
+                        if (targetRect.Right > targetRect.Left && targetRect.Bottom > targetRect.Top)
+                        {
+                            targetHwnd = hwndFromPoint;
+                        }
+                    }
+                }
+            }
+
+            // 3. 兼容方案：如果WindowFromPoint未命中，仍保留EnumWindows遍历
+            if (targetHwnd == IntPtr.Zero)
+            {
+                EnumWindows((hwnd, lParam) =>
+                {
+                    if (hwnd == thisHandle || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return true;
+
+                    // 过滤Cloaked窗口
+                    if (DwmGetWindowAttributeInt(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0) return true;
+
+                    RECT rect;
+                    if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out rect, Marshal.SizeOf(typeof(RECT))) != 0)
+                        GetWindowRect(hwnd, out rect);
+
+                    if (screenPoint.X >= rect.Left && screenPoint.X < rect.Right && screenPoint.Y >= rect.Top && screenPoint.Y < rect.Bottom)
+                    {
+                        if (rect.Right - rect.Left <= 0 || rect.Bottom - rect.Top <= 0) return true;
+                        targetHwnd = hwnd;
+                        targetRect = rect;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+
+            // 4. 更新选择框（反向转换为WPF逻辑像素）
             if (targetHwnd != IntPtr.Zero)
             {
-                double left = targetRect.Left / _scaleX;
-                double top = targetRect.Top / _scaleY;
-                double width = (targetRect.Right - targetRect.Left) / _scaleX;
-                double height = (targetRect.Bottom - targetRect.Top) / _scaleY;
+                double left = Math.Round(targetRect.Left / _scaleX, 2);
+                double top = Math.Round(targetRect.Top / _scaleY, 2);
+                double width = Math.Round((targetRect.Right - targetRect.Left) / _scaleX, 2);
+                double height = Math.Round((targetRect.Bottom - targetRect.Top) / _scaleY, 2);
+
+                // 确保选择框在屏幕范围内
+                left = Math.Max(0, left);
+                top = Math.Max(0, top);
+                width = Math.Max(10, Math.Min(width, SystemParameters.PrimaryScreenWidth - left));
+                height = Math.Max(10, Math.Min(height, SystemParameters.PrimaryScreenHeight - top));
 
                 SelectionRect.Visibility = Visibility.Visible;
-                Canvas.SetLeft(SelectionRect, left); Canvas.SetTop(SelectionRect, top);
-                SelectionRect.Width = Math.Max(0, width); SelectionRect.Height = Math.Max(0, height);
-                SelectionGeometry.Rect = new Rect(left, top, SelectionRect.Width, SelectionRect.Height);
+                Canvas.SetLeft(SelectionRect, left);
+                Canvas.SetTop(SelectionRect, top);
+                SelectionRect.Width = width;
+                SelectionRect.Height = height;
+                SelectionGeometry.Rect = new Rect(left, top, width, height);
+            }
+            else
+            {
+                // 无有效窗口时，隐藏选择框（还原为手动框选模式）
+                SelectionRect.Visibility = Visibility.Collapsed;
+                SelectionGeometry.Rect = new Rect(0, 0, 0, 0);
             }
         }
         // ------------------------------------------
@@ -658,6 +719,13 @@ namespace UltraCapture
             }
         }
 
+        // ====================== [新增：修复 BtnClose_Click 缺失问题] ======================
+        private void BtnClose_Click(object sender, RoutedEventArgs e)
+        {
+            CloseCapture();
+        }
+        // ================================================================================
+
         private BitmapSource? GetCroppedImage()
         {
             if (SelectionRect.Width <= 2 || SelectionRect.Height <= 2 || _fullScreenshot == null) return null;
@@ -692,8 +760,6 @@ namespace UltraCapture
             _fullScreenshot = null;
             _isCapturing = false;
         }
-
-        private void BtnClose_Click(object sender, RoutedEventArgs e) => CloseCapture();
 
         private System.Windows.Media.Brush GetCurrentColor()
         {
