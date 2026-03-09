@@ -14,17 +14,14 @@ using Win32 = Microsoft.Win32;
 
 namespace UltraCapture
 {
-    // 修復：自定義 SafeHandle 以正確釋放游標句柄
     internal class SafeIconHandle : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid
     {
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyIcon(IntPtr hIcon);
-
         public SafeIconHandle(IntPtr handle) : base(true)
         {
             SetHandle(handle);
         }
-
         protected override bool ReleaseHandle()
         {
             return DestroyIcon(handle);
@@ -38,21 +35,68 @@ namespace UltraCapture
         [DllImport("user32.dll")]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
-        // --- 生成游標所需的 Win32 API ---
         [StructLayout(LayoutKind.Sequential)]
         private struct IconInfo { public bool fIcon; public int xHotspot; public int yHotspot; public IntPtr hbmMask; public IntPtr hbmColor; }
 
         [DllImport("user32.dll")]
         private static extern IntPtr CreateIconIndirect(ref IconInfo icon);
-
         [DllImport("user32.dll")]
         private static extern bool GetIconInfo(IntPtr hIcon, ref IconInfo pIconInfo);
-
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool DestroyIcon(IntPtr hIcon);
-
         [DllImport("gdi32.dll")]
         private static extern bool DeleteObject(IntPtr hObject);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+        private static extern int DwmGetWindowAttribute(
+    IntPtr hwnd,
+    int dwAttribute,
+    out RECT pvAttribute,
+    int cbAttribute);
+
+        [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+        private static extern int DwmGetWindowAttributeInt(
+    IntPtr hwnd,
+    int dwAttribute,
+    out int pvAttribute,
+    int cbAttribute);
+
+        private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+        private const int DWMWA_CLOAKED = 14;
+
+        [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+        private static extern int DwmGetWindowAttributeState(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        // --- [新增 Win32 API 用于增强检测] ---
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(Drawing.Point point);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+        private const uint GA_ROOT = 2;
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
+
+
+        // ------------------------------------
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
         private const int HOTKEY_ID = 9000;
         private WinForms.NotifyIcon? _notifyIcon;
@@ -61,11 +105,18 @@ namespace UltraCapture
 
         private bool _isDrawingMode, _isArrowMode, _isTextMode;
         private bool _isResizing = false;
+        private bool _isSelectionConfirmed = false;
         private HitType _mouseHitType = HitType.None;
         private List<UIElement> _annotations = new List<UIElement>();
         private FrameworkElement? _currentElement;
 
         private System.Windows.Input.Cursor? _rectCursor;
+
+        private bool _isCapturing = false;
+
+        // [优化] 缓存缩放比例
+        private double _scaleX = 1.0;
+        private double _scaleY = 1.0;
 
         private enum HitType { None, Body, UL, UR, LL, LR, L, R, T, B };
 
@@ -86,6 +137,12 @@ namespace UltraCapture
             IntPtr handle = new WindowInteropHelper(this).Handle;
             HwndSource? source = HwndSource.FromHwnd(handle);
             source?.AddHook(HwndHook);
+            // 获取初始 DPI 缩放
+            if (source?.CompositionTarget != null)
+            {
+                _scaleX = source.CompositionTarget.TransformToDevice.M11;
+                _scaleY = source.CompositionTarget.TransformToDevice.M22;
+            }
             RegisterHotKey(handle, HOTKEY_ID, 0x0004, 0x43); // Shift+C
             this.Visibility = Visibility.Collapsed;
         }
@@ -95,12 +152,20 @@ namespace UltraCapture
             IntPtr handle = new WindowInteropHelper(this).Handle;
             UnregisterHotKey(handle, HOTKEY_ID);
             _notifyIcon?.Dispose();
+            _fullScreenshot?.Dispose(); // [优化] 退出时清理图片
             base.OnClosed(e);
         }
 
         private IntPtr HwndHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
-            if (msg == 0x0312 && wParam.ToInt32() == HOTKEY_ID) { StartCapture(); handled = true; }
+            if (msg == 0x0312 && wParam.ToInt32() == HOTKEY_ID)
+            {
+                if (!_isCapturing)
+                {
+                    StartCapture();
+                }
+                handled = true;
+            }
             return IntPtr.Zero;
         }
 
@@ -108,18 +173,24 @@ namespace UltraCapture
         {
             _notifyIcon = new WinForms.NotifyIcon { Icon = Drawing.SystemIcons.Application, Visible = true, Text = "UltraCapture" };
             var menu = new WinForms.ContextMenuStrip();
-            menu.Items.Add("開始截圖 (Shift+C)", null, (s, e) => StartCapture());
+            menu.Items.Add("開始截圖 (Shift+C)", null, (s, e) =>
+            {
+                if (!_isCapturing) StartCapture();
+            });
             menu.Items.Add("退出", null, (s, e) => System.Windows.Application.Current.Shutdown());
             _notifyIcon.ContextMenuStrip = menu;
         }
 
         private void StartCapture()
         {
+            _isCapturing = true;
+
             this.Visibility = Visibility.Collapsed;
             System.Threading.Thread.Sleep(250);
 
             double scaleX = 1.0, scaleY = 1.0;
             var source = PresentationSource.FromVisual(this);
+
             if (source?.CompositionTarget != null)
             {
                 scaleX = source.CompositionTarget.TransformToDevice.M11;
@@ -140,6 +211,7 @@ namespace UltraCapture
 
             ResetCanvas();
             this.Visibility = Visibility.Visible;
+            this.Topmost = true; // [优化] 确保截图窗口始终在最顶层以接收事件
             this.Activate();
         }
 
@@ -149,9 +221,9 @@ namespace UltraCapture
             _annotations.Clear();
             SelectionGeometry.Rect = new Rect(0, 0, 0, 0);
             SelectionRect.Visibility = Visibility.Collapsed;
-            // 修復：改為 CaptureToolBar
             CaptureToolBar.Visibility = Visibility.Collapsed;
             _isDrawingMode = _isArrowMode = _isTextMode = _isResizing = false;
+            _isSelectionConfirmed = false;
             UpdateCursor();
         }
 
@@ -170,21 +242,16 @@ namespace UltraCapture
                         g.DrawRectangle(pBlack, 1, 1, size - 3, size - 3);
                     }
                 }
-
                 IntPtr hIcon = bmp.GetHicon();
                 IconInfo info = new IconInfo();
                 GetIconInfo(hIcon, ref info);
-
                 info.xHotspot = size / 2;
                 info.yHotspot = size / 2;
                 info.fIcon = false;
-
                 IntPtr hCursor = CreateIconIndirect(ref info);
                 DestroyIcon(hIcon);
-
                 if (info.hbmColor != IntPtr.Zero) DeleteObject(info.hbmColor);
                 if (info.hbmMask != IntPtr.Zero) DeleteObject(info.hbmMask);
-
                 return CursorInteropHelper.Create(new SafeIconHandle(hCursor));
             }
         }
@@ -200,7 +267,7 @@ namespace UltraCapture
             }
             else if (_isArrowMode)
                 this.Cursor = System.Windows.Input.Cursors.Cross;
-            else if (SelectionRect.Visibility != Visibility.Visible)
+            else if (!_isSelectionConfirmed)
                 this.Cursor = System.Windows.Input.Cursors.Cross;
             else
                 this.Cursor = System.Windows.Input.Cursors.Arrow;
@@ -250,16 +317,29 @@ namespace UltraCapture
 
         private void MainCanvas_MouseDown(object sender, MouseButtonEventArgs e)
         {
-            // 修復：改為 CaptureToolBar
             if (IsClickInsideControl(e.OriginalSource as DependencyObject, CaptureToolBar)) return;
             System.Windows.Point pos = e.GetPosition(MainCanvas);
 
-            if (!_isDrawingMode && !_isArrowMode && !_isTextMode && SelectionRect.Visibility == Visibility.Visible)
+            if (e.ChangedButton == MouseButton.Right)
             {
-                _mouseHitType = GetHitType(pos);
-                if (_mouseHitType != HitType.None)
+                if (!_isSelectionConfirmed)
                 {
-                    _isResizing = true; _startPoint = pos; e.Handled = true; return;
+                    CloseCapture();
+                    return;
+                }
+            }
+
+            if (e.ChangedButton != MouseButton.Left) return;
+
+            if (!_isDrawingMode && !_isArrowMode && !_isTextMode)
+            {
+                if (_isSelectionConfirmed && SelectionRect.Visibility == Visibility.Visible)
+                {
+                    _mouseHitType = GetHitType(pos);
+                    if (_mouseHitType != HitType.None)
+                    {
+                        _isResizing = true; _startPoint = pos; e.Handled = true; return;
+                    }
                 }
             }
 
@@ -296,15 +376,13 @@ namespace UltraCapture
             }
             else
             {
-                SelectionRect.Visibility = Visibility.Visible;
-                SelectionRect.Width = 0; SelectionRect.Height = 0;
+                _isSelectionConfirmed = false;
             }
         }
 
         private void MainCanvas_MouseMove(object sender, System.Windows.Input.MouseEventArgs e)
         {
             System.Windows.Point pos = e.GetPosition(MainCanvas);
-            // 修復：改為 CaptureToolBar
             if (IsClickInsideControl(e.OriginalSource as DependencyObject, CaptureToolBar))
             {
                 this.Cursor = System.Windows.Input.Cursors.Arrow;
@@ -313,12 +391,27 @@ namespace UltraCapture
 
             if (e.LeftButton == MouseButtonState.Pressed)
             {
-                if (_isResizing) UpdateSelectionResize(pos);
-                else UpdateNewElement(pos);
+                if (_isResizing)
+                {
+                    UpdateSelectionResize(pos);
+                }
+                else
+                {
+                    if (_isDrawingMode || _isArrowMode || _isTextMode ||
+                        Math.Abs(pos.X - _startPoint.X) > 3 || Math.Abs(pos.Y - _startPoint.Y) > 3)
+                    {
+                        UpdateNewElement(pos);
+                    }
+                }
             }
             else
             {
-                if (!_isDrawingMode && !_isArrowMode && !_isTextMode && SelectionRect.Visibility == Visibility.Visible)
+                if (!_isDrawingMode && !_isArrowMode && !_isTextMode && !_isSelectionConfirmed)
+                {
+                    UpdateAutoWindowDetection(pos);
+                }
+
+                if (!_isDrawingMode && !_isArrowMode && !_isTextMode && SelectionRect.Visibility == Visibility.Visible && _isSelectionConfirmed)
                 {
                     HitType hit = GetHitType(pos);
                     switch (hit)
@@ -338,23 +431,118 @@ namespace UltraCapture
             }
         }
 
+        private void MainCanvas_MouseUp(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ChangedButton != MouseButton.Left) return;
+
+            _currentElement = null;
+            _isResizing = false;
+
+            if (!_isDrawingMode && !_isArrowMode && !_isTextMode && !_isSelectionConfirmed)
+            {
+                if (SelectionRect.Visibility == Visibility.Visible && SelectionRect.Width > 0)
+                {
+                    _isSelectionConfirmed = true;
+                    CaptureToolBar.Visibility = Visibility.Visible;
+                    UpdateToolBarPosition(Canvas.GetLeft(SelectionRect), Canvas.GetTop(SelectionRect), SelectionRect.Width, SelectionRect.Height);
+                }
+            }
+        }
+
+        // --- [修改后的 UpdateAutoWindowDetection] ---
+        private void UpdateAutoWindowDetection(System.Windows.Point pos)
+        {
+            // [优化] 使用缓存的 _scaleX/Y
+            Drawing.Point screenPoint = new Drawing.Point((int)(pos.X * _scaleX), (int)(pos.Y * _scaleY));
+            IntPtr thisHandle = new WindowInteropHelper(this).Handle;
+            IntPtr targetHwnd = IntPtr.Zero;
+            RECT targetRect = new RECT();
+
+            EnumWindows((hwnd, lParam) =>
+            {
+                if (hwnd == thisHandle || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return true;
+
+                // 过滤 Cloaked 窗口 (Win10+ 虚拟桌面或 UWP 挂起)
+                if (DwmGetWindowAttributeInt(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0) return true;
+
+                RECT rect;
+                if (DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out rect, Marshal.SizeOf(typeof(RECT))) != 0)
+                    GetWindowRect(hwnd, out rect);
+
+                if (screenPoint.X >= rect.Left && screenPoint.X < rect.Right && screenPoint.Y >= rect.Top && screenPoint.Y < rect.Bottom)
+                {
+                    if (rect.Right - rect.Left <= 0 || rect.Bottom - rect.Top <= 0) return true;
+                    targetHwnd = hwnd;
+                    targetRect = rect;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            if (targetHwnd != IntPtr.Zero)
+            {
+                double left = targetRect.Left / _scaleX;
+                double top = targetRect.Top / _scaleY;
+                double width = (targetRect.Right - targetRect.Left) / _scaleX;
+                double height = (targetRect.Bottom - targetRect.Top) / _scaleY;
+
+                SelectionRect.Visibility = Visibility.Visible;
+                Canvas.SetLeft(SelectionRect, left); Canvas.SetTop(SelectionRect, top);
+                SelectionRect.Width = Math.Max(0, width); SelectionRect.Height = Math.Max(0, height);
+                SelectionGeometry.Rect = new Rect(left, top, SelectionRect.Width, SelectionRect.Height);
+            }
+        }
+        // ------------------------------------------
+
         private void UpdateSelectionResize(System.Windows.Point pos)
         {
             double left = Canvas.GetLeft(SelectionRect), top = Canvas.GetTop(SelectionRect);
             double width = SelectionRect.Width, height = SelectionRect.Height;
             double dx = pos.X - _startPoint.X, dy = pos.Y - _startPoint.Y;
 
+            double screenW = SystemParameters.PrimaryScreenWidth;
+            double screenH = SystemParameters.PrimaryScreenHeight;
+
             switch (_mouseHitType)
             {
-                case HitType.Body: left += dx; top += dy; break;
-                case HitType.R: width = Math.Max(10, width + dx); break;
-                case HitType.B: height = Math.Max(10, height + dy); break;
-                case HitType.L: if (width - dx > 10) { left += dx; width -= dx; } break;
-                case HitType.T: if (height - dy > 10) { top += dy; height -= dy; } break;
-                case HitType.UL: if (width - dx > 10 && height - dy > 10) { left += dx; width -= dx; top += dy; height -= dy; } break;
-                case HitType.UR: if (height - dy > 10) { width = Math.Max(10, width + dx); top += dy; height -= dy; } break;
-                case HitType.LL: if (width - dx > 10) { left += dx; width -= dx; height = Math.Max(10, height + dy); } break;
-                case HitType.LR: width = Math.Max(10, width + dx); height = Math.Max(10, height + dy); break;
+                case HitType.Body:
+                    left = Math.Max(0, Math.Min(screenW - width, left + dx));
+                    top = Math.Max(0, Math.Min(screenH - height, top + dy));
+                    break;
+                case HitType.R:
+                    width = Math.Max(10, Math.Min(screenW - left, width + dx));
+                    break;
+                case HitType.B:
+                    height = Math.Max(10, Math.Min(screenH - top, height + dy));
+                    break;
+                case HitType.L:
+                    double newL = Math.Max(0, Math.Min(left + width - 10, left + dx));
+                    width += (left - newL); left = newL;
+                    break;
+                case HitType.T:
+                    double newT = Math.Max(0, Math.Min(top + height - 10, top + dy));
+                    height += (top - newT); top = newT;
+                    break;
+                case HitType.UL:
+                    double ulL = Math.Max(0, Math.Min(left + width - 10, left + dx));
+                    double ulT = Math.Max(0, Math.Min(top + height - 10, top + dy));
+                    width += (left - ulL); left = ulL;
+                    height += (top - ulT); top = ulT;
+                    break;
+                case HitType.UR:
+                    double urT = Math.Max(0, Math.Min(top + height - 10, top + dy));
+                    width = Math.Max(10, Math.Min(screenW - left, width + dx));
+                    height += (top - urT); top = urT;
+                    break;
+                case HitType.LL:
+                    double llL = Math.Max(0, Math.Min(left + width - 10, left + dx));
+                    width += (left - llL); left = llL;
+                    height = Math.Max(10, Math.Min(screenH - top, height + dy));
+                    break;
+                case HitType.LR:
+                    width = Math.Max(10, Math.Min(screenW - left, width + dx));
+                    height = Math.Max(10, Math.Min(screenH - top, height + dy));
+                    break;
             }
 
             Canvas.SetLeft(SelectionRect, left); Canvas.SetTop(SelectionRect, top);
@@ -366,21 +554,25 @@ namespace UltraCapture
 
         private void UpdateNewElement(System.Windows.Point pos)
         {
-            var rect = new Rect(_startPoint, pos);
+            double px = Math.Max(0, Math.Min(SystemParameters.PrimaryScreenWidth, pos.X));
+            double py = Math.Max(0, Math.Min(SystemParameters.PrimaryScreenHeight, pos.Y));
+
+            var rect = new Rect(_startPoint, new System.Windows.Point(px, py));
+
             if (_isDrawingMode && _currentElement is System.Windows.Shapes.Rectangle r)
             {
                 Canvas.SetLeft(r, rect.X); Canvas.SetTop(r, rect.Y); r.Width = rect.Width; r.Height = rect.Height;
             }
             else if (_isArrowMode && _currentElement is System.Windows.Shapes.Path p)
             {
-                p.Data = CreateArrowGeometry(_startPoint, pos);
+                p.Data = CreateArrowGeometry(_startPoint, new System.Windows.Point(px, py));
             }
             else if (!_isTextMode && !_isDrawingMode && !_isArrowMode)
             {
+                _isSelectionConfirmed = true;
                 SelectionGeometry.Rect = rect;
                 Canvas.SetLeft(SelectionRect, rect.X); Canvas.SetTop(SelectionRect, rect.Y);
                 SelectionRect.Width = rect.Width; SelectionRect.Height = rect.Height;
-                // 修復：改為 CaptureToolBar
                 CaptureToolBar.Visibility = Visibility.Visible;
                 UpdateToolBarPosition(rect.X, rect.Y, rect.Width, rect.Height);
             }
@@ -388,15 +580,38 @@ namespace UltraCapture
 
         private void UpdateToolBarPosition(double x, double y, double w, double h)
         {
-            // 修復：改為 CaptureToolBar
-            double left = x + w - CaptureToolBar.ActualWidth;
-            double top = (y + h + 5 + 60 > MainCanvas.Height) ? y - 60 : y + h + 5;
-            Canvas.SetLeft(CaptureToolBar, Math.Max(0, left));
-            Canvas.SetTop(CaptureToolBar, Math.Max(0, top));
+            if (CaptureToolBar.ActualWidth == 0)
+            {
+                CaptureToolBar.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+            }
+
+            double tbWidth = CaptureToolBar.DesiredSize.Width > 0 ? CaptureToolBar.DesiredSize.Width : CaptureToolBar.ActualWidth;
+            double tbHeight = CaptureToolBar.DesiredSize.Height > 0 ? CaptureToolBar.DesiredSize.Height : CaptureToolBar.ActualHeight;
+            double margin = 5;
+
+            double left = x + w - tbWidth;
+            left = Math.Max(margin, Math.Min(SystemParameters.PrimaryScreenWidth - tbWidth - margin, left));
+
+            double top = y + h + margin;
+
+            if (top + tbHeight > SystemParameters.PrimaryScreenHeight - margin)
+            {
+                top = y - tbHeight - margin;
+            }
+
+            if (top < margin)
+            {
+                if (h > tbHeight + margin * 2)
+                    top = y + h - tbHeight - margin;
+                else
+                    top = margin;
+            }
+
+            Canvas.SetLeft(CaptureToolBar, left);
+            Canvas.SetTop(CaptureToolBar, top);
         }
 
         private void ToolBar_MouseDown(object sender, MouseButtonEventArgs e) => e.Handled = true;
-        private void MainCanvas_MouseUp(object sender, MouseButtonEventArgs e) { _currentElement = null; _isResizing = false; }
 
         private Geometry CreateArrowGeometry(System.Windows.Point start, System.Windows.Point end)
         {
@@ -449,7 +664,6 @@ namespace UltraCapture
             double left = Canvas.GetLeft(SelectionRect), top = Canvas.GetTop(SelectionRect);
             double width = SelectionRect.Width, height = SelectionRect.Height;
 
-            // 修復：改為 CaptureToolBar
             CaptureToolBar.Visibility = SelectionRect.Visibility = MaskPath.Visibility = Visibility.Collapsed;
             try
             {
@@ -470,7 +684,15 @@ namespace UltraCapture
             finally { CaptureToolBar.Visibility = SelectionRect.Visibility = MaskPath.Visibility = Visibility.Visible; }
         }
 
-        private void CloseCapture() { this.Visibility = Visibility.Collapsed; _fullScreenshot?.Dispose(); _fullScreenshot = null; }
+        private void CloseCapture()
+        {
+            this.Topmost = false; // [新增] 退出时取消置顶
+            this.Visibility = Visibility.Collapsed;
+            _fullScreenshot?.Dispose();
+            _fullScreenshot = null;
+            _isCapturing = false;
+        }
+
         private void BtnClose_Click(object sender, RoutedEventArgs e) => CloseCapture();
 
         private System.Windows.Media.Brush GetCurrentColor()

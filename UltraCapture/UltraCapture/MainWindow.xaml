@@ -11,10 +11,24 @@
     <Window.Resources>
         <Style TargetType="Button">
             <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Margin" Value="2"/>
+            <Setter Property="Padding" Value="5,0"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
         </Style>
+
         <Style TargetType="ComboBox">
             <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
         </Style>
+
+        <DataTemplate x:Key="ColorItemTemplate">
+            <StackPanel Orientation="Horizontal">
+                <Rectangle Width="14" Height="14" Fill="{Binding Tag}" 
+                           Margin="0,0,8,0" Stroke="Gray" StrokeThickness="0.5" RadiusX="2" RadiusY="2"/>
+                <TextBlock Text="{Binding Content}" VerticalAlignment="Center"/>
+            </StackPanel>
+        </DataTemplate>
     </Window.Resources>
 
     <Canvas x:Name="MainCanvas" Background="Transparent" 
@@ -28,7 +42,7 @@
             <Path.Data>
                 <CombinedGeometry GeometryCombineMode="Exclude">
                     <CombinedGeometry.Geometry1>
-                        <RectangleGeometry Rect="0,0,10000,10000" />
+                        <RectangleGeometry Rect="0,0,50000,50000" />
                     </CombinedGeometry.Geometry1>
                     <CombinedGeometry.Geometry2>
                         <RectangleGeometry x:Name="SelectionGeometry" Rect="0,0,0,0" />
@@ -37,29 +51,28 @@
             </Path.Data>
         </Path>
 
-        <Rectangle x:Name="SelectionRect" Stroke="Cyan" StrokeThickness="2" Visibility="Collapsed" IsHitTestVisible="True"/>
+        <Rectangle x:Name="SelectionRect" Stroke="Cyan" StrokeThickness="2" 
+                   Visibility="Collapsed" IsHitTestVisible="True"/>
 
-        <Border x:Name="CaptureToolBar" Background="White" Height="50" Visibility="Collapsed" 
-                CornerRadius="5" Padding="5" VerticalAlignment="Top"
+        <Border x:Name="CaptureToolBar" Background="White" Height="46" Visibility="Collapsed" 
+                CornerRadius="4" Padding="4" VerticalAlignment="Top"
+                UseLayoutRounding="True"
                 MouseDown="ToolBar_MouseDown">
             <Border.Effect>
-                <DropShadowEffect BlurRadius="10" ShadowDepth="2" Opacity="0.5"/>
+                <DropShadowEffect BlurRadius="12" ShadowDepth="0" Opacity="0.3" Color="Black"/>
             </Border.Effect>
-            <StackPanel Orientation="Horizontal">
-                <Button Content="矩形" Width="40" Margin="2" Click="BtnRect_Click"/>
-                <Button Content="箭頭" Width="40" Margin="2" Click="BtnArrow_Click"/>
-                <Button Content="文字" Width="40" Margin="2" Click="BtnText_Click"/>
-                <Button x:Name="BtnUndo" Content="撤銷" Width="40" Margin="2" Click="BtnUndo_Click" Background="#FFE0E0E0"/>
 
-                <ComboBox x:Name="ComboColor" Width="100" VerticalAlignment="Center" Margin="5" SelectedIndex="0">
-                    <ComboBox.ItemTemplate>
-                        <DataTemplate>
-                            <StackPanel Orientation="Horizontal">
-                                <Rectangle Width="15" Height="15" Fill="{Binding Tag}" Margin="0,0,5,0" Stroke="Black" StrokeThickness="0.5"/>
-                                <TextBlock Text="{Binding Content}"/>
-                            </StackPanel>
-                        </DataTemplate>
-                    </ComboBox.ItemTemplate>
+            <StackPanel Orientation="Horizontal">
+                <Button Content="矩形" Width="42" Click="BtnRect_Click"/>
+                <Button Content="箭頭" Width="42" Click="BtnArrow_Click"/>
+                <Button Content="文字" Width="42" Click="BtnText_Click"/>
+
+                <Button x:Name="BtnUndo" Content="撤銷" Width="42" Click="BtnUndo_Click" Background="#FFF0F0F0"/>
+
+                <Separator Style="{StaticResource {x:Static ToolBar.SeparatorStyleKey}}" Margin="4,2"/>
+
+                <ComboBox x:Name="ComboColor" Width="90" Margin="4,2" SelectedIndex="0"
+                          ItemTemplate="{StaticResource ColorItemTemplate}">
                     <ComboBoxItem Content="紅色" Tag="Red"/>
                     <ComboBoxItem Content="橙色" Tag="Orange"/>
                     <ComboBoxItem Content="黃色" Tag="Yellow"/>
@@ -72,11 +85,16 @@
                     <ComboBoxItem Content="白色" Tag="White"/>
                 </ComboBox>
 
-                <Slider x:Name="SliderThickness" Width="60" Minimum="1" Maximum="10" Value="3" VerticalAlignment="Center" Margin="5,0"/>
+                <Slider x:Name="SliderThickness" Width="70" Minimum="1" Maximum="10" Value="3" 
+                        VerticalAlignment="Center" Margin="6,0"
+                        TickFrequency="1" IsSnapToTickEnabled="True"
+                        ToolTip="{Binding RelativeSource={RelativeSource Self}, Path=Value}"/>
 
-                <Button Content="複製" Width="45" Margin="2" Click="BtnCopy_Click"/>
-                <Button Content="保存" Width="45" Margin="2" Click="BtnSave_Click"/>
-                <Button Content="關閉" Width="45" Margin="2" Click="BtnClose_Click"/>
+                <Separator Style="{StaticResource {x:Static ToolBar.SeparatorStyleKey}}" Margin="4,2"/>
+
+                <Button Content="複製" Width="48" Click="BtnCopy_Click"/>
+                <Button Content="保存" Width="48" Click="BtnSave_Click"/>
+                <Button Content="關閉" Width="48" Click="BtnClose_Click" Background="#FFFEECEC" Foreground="#FFD11A1A"/>
             </StackPanel>
         </Border>
     </Canvas>
